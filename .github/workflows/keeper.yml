@@ -166,7 +166,7 @@ jobs:
               private var binding = false
               private var serviceArgs: Shizuku.UserServiceArgs? = null
               private val mainHandler = Handler(Looper.getMainLooper())
-              private val bindTimeout = Runnable {
+              private val bindTimeout: Runnable = Runnable {
                   if (binding) {
                       binding = false
                       shell = null
@@ -177,7 +177,7 @@ jobs:
 
               private class Task(val id: Int, val display: Int, val user: Int, val pkg: String)
 
-              private val connection = object : ServiceConnection {
+              private val connection: ServiceConnection = object : ServiceConnection {
                   override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                       mainHandler.removeCallbacks(bindTimeout)
                       binding = false
