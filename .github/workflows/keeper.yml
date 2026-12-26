@@ -32,6 +32,12 @@ jobs:
           mkdir -p "keeper/app/src/main"
           cat > 'keeper/app/src/main/AndroidManifest.xml' <<'__EOF__'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -124,7 +130,12 @@ jobs:
                           1 -> create(data.readInt(), data.readInt(), data.readInt(), data.readInt()).toString()
                           2 -> ProcessBuilder("sh", "-c", data.readString()!!).redirectErrorStream(true).start()
                               .inputStream.bufferedReader().readText()
-                          else -> { displays.remove(data.readInt())?.let { it.first.release(); it.second.close() }; "" }
+                          else -> {
+                              val displayId = data.readInt()
+                              val entry = displays.entries.firstOrNull { it.value.first.display.displayId == displayId }
+                              entry?.let { displays.remove(it.key)?.let { pair -> pair.first.release(); pair.second.close() } }
+                              ""
+                          }
                       }
                       reply.writeNoException()
                       reply.writeString(result)
@@ -152,18 +163,63 @@ jobs:
           class MainActivity : Activity() {
               private lateinit var list: LinearLayout
               private var shell: IBinder? = null
+              private var binding = false
+              private var serviceArgs: Shizuku.UserServiceArgs? = null
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val bindTimeout = Runnable {
+                  if (binding) {
+                      binding = false
+                      shell = null
+                      serviceArgs?.let { runCatching { Shizuku.unbindUserService(it, connection, false) } }
+                      showRetry("Shizuku did not start its service in time. Check that Shizuku is running, then retry.")
+                  }
+              }
 
               private class Task(val id: Int, val display: Int, val user: Int, val pkg: String)
 
               private val connection = object : ServiceConnection {
-                  override fun onServiceConnected(name: ComponentName?, service: IBinder?) { shell = service; refresh() }
-                  override fun onServiceDisconnected(name: ComponentName?) { shell = null }
+                  override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                      mainHandler.removeCallbacks(bindTimeout)
+                      binding = false
+                      if (service == null || !service.isBinderAlive) {
+                          shell = null
+                          showRetry("Shizuku connected, but its app service is unavailable.")
+                      } else {
+                          shell = service
+                          refresh()
+                      }
+                  }
+
+                  override fun onServiceDisconnected(name: ComponentName?) {
+                      mainHandler.removeCallbacks(bindTimeout)
+                      shell = null
+                      binding = false
+                      showRetry("The Shizuku service disconnected. Check Shizuku, then retry.")
+                  }
+              }
+
+              private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+                  if (requestCode == 1) {
+                      if (grantResult == PackageManager.PERMISSION_GRANTED) connect()
+                      else showPermissionRequired("Shizuku permission was denied.")
+                  }
+              }
+
+              private val binderReceivedListener = Shizuku.OnBinderReceivedListener { connect() }
+              private val binderDeadListener = Shizuku.OnBinderDeadListener {
+                  mainHandler.removeCallbacks(bindTimeout)
+                  shell = null
+                  binding = false
+                  showRetry("Shizuku stopped. Start it again, then retry.")
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
                   setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(list) })
+                  Shizuku.addRequestPermissionResultListener(permissionResultListener)
+                  Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                  Shizuku.addBinderDeadListener(binderDeadListener)
                   if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)
               }
 
@@ -174,22 +230,75 @@ jobs:
               private fun button(text: String, action: () -> Unit) =
                   list.addView(Button(this).apply { this.text = text; setOnClickListener { action() } })
 
-              private fun connect() {
+              private fun showRetry(text: String) {
                   list.removeAllViews()
-                  if (!Shizuku.pingBinder()) {
-                      message("Shizuku is not running. Start it, then tap Retry.")
-                      button("Retry") { connect() }
-                  } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                      button("Allow Shizuku") { Shizuku.requestPermission(1) }
-                  } else if (shell?.pingBinder() == true) {
-                      refresh()
-                  } else {
-                      message("Connecting...")
+                  message(text)
+                  button("Retry") { connect() }
+              }
+
+              private fun showPermissionRequired(text: String = "Keeper needs Shizuku permission to manage app displays.") {
+                  list.removeAllViews()
+                  message(text)
+                  button("Allow Shizuku") {
+                      try {
+                          Shizuku.requestPermission(1)
+                      } catch (e: Exception) {
+                          showRetry("Could not request Shizuku permission: ${e.message ?: e.javaClass.simpleName}")
+                      }
+                  }
+              }
+
+              private fun connect() {
+                  if (!::list.isInitialized) return
+                  list.removeAllViews()
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          showRetry("Shizuku is not running. Start it, then tap Retry.")
+                          return
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          showPermissionRequired()
+                          return
+                      }
+                      if (shell?.isBinderAlive == true) {
+                          refresh()
+                          return
+                      }
+                      if (binding) {
+                          message("Connecting to Shizuku...")
+                          return
+                      }
+
+                      message("Connecting to Shizuku...")
+                      binding = true
                       val args = Shizuku.UserServiceArgs(ComponentName(packageName, DisplayService::class.java.name))
                           .daemon(true).processNameSuffix("display").version(1)
-                      Shizuku.bindUserService(args, connection)
-                      button("Retry") { connect() }
+                      serviceArgs = args
+                      mainHandler.removeCallbacks(bindTimeout)
+                      mainHandler.postDelayed(bindTimeout, 15_000)
+                      try {
+                          Shizuku.bindUserService(args, connection)
+                      } catch (e: Exception) {
+                          mainHandler.removeCallbacks(bindTimeout)
+                          binding = false
+                          showRetry("Could not connect to Shizuku: ${e.message ?: e.javaClass.simpleName}")
+                      }
+                  } catch (e: Exception) {
+                      mainHandler.removeCallbacks(bindTimeout)
+                      binding = false
+                      showRetry("Could not connect to Shizuku: ${e.message ?: e.javaClass.simpleName}")
                   }
+              }
+
+              override fun onDestroy() {
+                  mainHandler.removeCallbacks(bindTimeout)
+                  Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+                  Shizuku.removeBinderReceivedListener(binderReceivedListener)
+                  Shizuku.removeBinderDeadListener(binderDeadListener)
+                  serviceArgs?.let { runCatching { Shizuku.unbindUserService(it, connection, false) } }
+                  shell = null
+                  binding = false
+                  super.onDestroy()
               }
 
               private fun call(code: Int, write: (Parcel) -> Unit): String {
@@ -197,7 +306,8 @@ jobs:
                   val reply = Parcel.obtain()
                   try {
                       write(data)
-                      checkNotNull(shell).transact(code, data, reply, 0)
+                      checkNotNull(shell) { "Shizuku service is not connected" }
+                          .transact(code, data, reply, 0)
                       reply.readException()
                       return reply.readString() ?: ""
                   } finally { data.recycle(); reply.recycle() }
@@ -205,7 +315,17 @@ jobs:
 
               private fun exec(command: String) = call(2) { it.writeString(command) }
 
-              private fun tasks(): List<Task> = exec("am stack list").split("RootTask id=").drop(1).mapNotNull { block ->
+              private fun execChecked(command: String): String {
+                  val output = exec(command)
+                  check(!output.contains("Error:") && !output.contains("Exception:")) {
+                      output.ifBlank { "Android could not run the requested command." }
+                  }
+                  return output
+              }
+
+              private fun shellQuote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+
+              private fun tasks(): List<Task> = execChecked("am stack list").split("RootTask id=").drop(1).mapNotNull { block ->
                   val id = block.takeWhile(Char::isDigit).toIntOrNull()
                   val display = Regex("displayId=(\\d+)").find(block)?.groupValues?.get(1)?.toInt()
                   val user = Regex("userId=(\\d+)").find(block)?.groupValues?.get(1)?.toInt() ?: 0
@@ -217,13 +337,20 @@ jobs:
                   runCatching(action).onFailure { e -> runOnUiThread { Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show() } }
               }
 
+              private fun stopKeeperIfIdle() {
+                  if (shell?.isBinderAlive == true && runCatching { tasks().none { it.display != 0 } }.getOrDefault(false)) {
+                      stopService(Intent(this, AliveService::class.java))
+                  }
+              }
+
               private fun refresh() {
                   work {
                       val found = tasks()
                       runOnUiThread {
                           list.removeAllViews()
-                          message("Open your app first, come back here, then tap it to hide it. Tap again to bring it back.")
+                          message("Choose an open app to hide, or start an installed app directly in the background.")
                           button("Refresh") { refresh() }
+                          message("Open apps")
                           found.forEach { task ->
                               val name = runCatching {
                                   packageManager.getApplicationInfo(task.pkg, 0).loadLabel(packageManager).toString()
@@ -232,28 +359,72 @@ jobs:
                               if (task.display == 0) button("Hide $name$copy") { hide(task) }
                               else button("Show $name$copy") { show(task) }
                           }
+                          val activePackages = found.map { it.pkg }.toSet()
+                          val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                          val launchable = packageManager.queryIntentActivities(launchIntent, 0)
+                              .distinctBy { it.activityInfo.packageName }
+                              .filter { it.activityInfo.packageName != packageName &&
+                                  it.activityInfo.packageName != "com.android.systemui" &&
+                                  it.activityInfo.packageName !in activePackages }
+                              .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
+                          message("Start in background")
+                          if (launchable.isEmpty()) message("No other launchable apps found.")
+                          launchable.forEach { info ->
+                              val app = info.activityInfo
+                              val name = info.loadLabel(packageManager).toString()
+                              button("Start $name") { startInBackground(app.packageName, app.name) }
+                          }
                       }
                   }
               }
 
               private fun hide(task: Task) {
                   val m = resources.displayMetrics
-                  startForegroundService(Intent(this, AliveService::class.java))
                   work {
-                      val display = call(1) {
-                          it.writeInt(task.id); it.writeInt(maxOf(m.widthPixels, m.heightPixels))
-                          it.writeInt(minOf(m.widthPixels, m.heightPixels)); it.writeInt(m.densityDpi)
+                      var display: Int? = null
+                      try {
+                          startForegroundService(Intent(this, AliveService::class.java))
+                          display = call(1) {
+                              it.writeInt(task.id); it.writeInt(maxOf(m.widthPixels, m.heightPixels))
+                              it.writeInt(minOf(m.widthPixels, m.heightPixels)); it.writeInt(m.densityDpi)
+                          }.toInt()
+                          execChecked("am display move-stack ${task.id} $display")
+                          runOnUiThread { refresh() }
+                      } catch (e: Exception) {
+                          display?.let { displayId -> runCatching { call(3) { it.writeInt(displayId) } } }
+                          stopKeeperIfIdle()
+                          throw e
                       }
-                      exec("am display move-stack ${task.id} $display")
-                      runOnUiThread { refresh() }
+                  }
+              }
+
+              private fun startInBackground(pkg: String, activity: String) {
+                  val m = resources.displayMetrics
+                  work {
+                      var display: Int? = null
+                      try {
+                          startForegroundService(Intent(this, AliveService::class.java))
+                          display = call(1) {
+                              it.writeInt(pkg.hashCode() xor Int.MIN_VALUE)
+                              it.writeInt(maxOf(m.widthPixels, m.heightPixels))
+                              it.writeInt(minOf(m.widthPixels, m.heightPixels)); it.writeInt(m.densityDpi)
+                          }.toInt()
+                          val component = ComponentName(pkg, activity).flattenToString()
+                          execChecked("am start --display $display -n ${shellQuote(component)}")
+                          runOnUiThread { refresh() }
+                      } catch (e: Exception) {
+                          display?.let { displayId -> runCatching { call(3) { it.writeInt(displayId) } } }
+                          stopKeeperIfIdle()
+                          throw e
+                      }
                   }
               }
 
               private fun show(task: Task) {
                   work {
-                      exec("am display move-stack ${task.id} 0")
-                      call(3) { it.writeInt(task.id) }
-                      if (tasks().none { it.display != 0 }) stopService(Intent(this, AliveService::class.java))
+                      execChecked("am display move-stack ${task.id} 0")
+                      call(3) { it.writeInt(task.display) }
+                      stopKeeperIfIdle()
                       runOnUiThread { refresh() }
                   }
               }
